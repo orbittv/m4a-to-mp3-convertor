@@ -5,7 +5,7 @@ import uuid
 from typing import Optional
 
 APP_NAME = "AudioConverter"
-APP_VERSION = "0.9"
+APP_VERSION = "1.0"
 
 AUDIO_EXTENSIONS = {
     ".m4a", ".aac", ".mp3", ".flac", ".wav", ".ogg", ".oga",
