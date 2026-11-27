@@ -1,2 +1,8 @@
-/__pycache__
-/ffmpeg
+/__pycache__/
+/ffmpeg/
+/build/
+/dist/
+*.spec
+*.pyc
+*.log
+*.tmp
