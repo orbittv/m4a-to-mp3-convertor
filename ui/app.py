@@ -6,7 +6,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 from core.config import AppConfig, load_config, save_config
-from core.engine import ConversionEngine
+from core.engine import ConversionEngine, default_worker_count, format_eta
 from core.ffmpeg_manager import download_ffmpeg, find_ffmpeg, find_ffprobe
 from core.models import (
     APP_VERSION,
@@ -14,11 +14,25 @@ from core.models import (
     AudioItem,
     ConversionSettings,
     FileStatus,
-    make_safe_output_path,
     resolve_output_params,
 )
-from core.probe import probe_audio_file, scan_audio_files
-from ui.theme import ACCENT, BG, BG2, FG, FG_DIM, GREEN, RED, ROW_EVEN, ROW_ODD, YELLOW, apply_theme
+from core.probe import probe_files_parallel, scan_audio_files
+from ui.theme import (
+    ACCENT,
+    BG,
+    BG2,
+    BLUE,
+    FG,
+    FG_DIM,
+    GREEN,
+    RED,
+    ROW_EVEN,
+    ROW_ODD,
+    YELLOW,
+    apply_theme,
+)
+
+THREAD_CHOICES = ["Auto", "1", "2", "4", "6", "8"]
 
 
 class ConverterApp(tk.Tk):
@@ -36,6 +50,11 @@ class ConverterApp(tk.Tk):
         self.output_dir = tk.StringVar(value=self._cfg.output_dir)
         initial_fmt = self._cfg.target_format if self._cfg.target_format in OUTPUT_FORMATS else "mp3"
         self._target_fmt = tk.StringVar(value=initial_fmt)
+
+        saved_threads = str(self._cfg.max_workers) if self._cfg.max_workers > 0 else "Auto"
+        if saved_threads not in THREAD_CHOICES:
+            saved_threads = "Auto"
+        self._threads_var = tk.StringVar(value=saved_threads)
 
         self._items: dict[str, AudioItem] = {}
         self._item_order: list[str] = []
@@ -85,6 +104,18 @@ class ConverterApp(tk.Tk):
                  font=("Segoe UI", 9), anchor="w", padx=8).grid(
                      row=0, column=3, sticky="ew", padx=(0, 12))
 
+        tk.Label(top, text="Threads:", bg=BG, fg=FG_DIM,
+                 font=("Segoe UI", 9)).grid(row=0, column=4, sticky="e", padx=(0, 4))
+        self._threads_combo = ttk.Combobox(
+            top,
+            textvariable=self._threads_var,
+            values=THREAD_CHOICES,
+            state="readonly",
+            width=5,
+            font=("Segoe UI", 9),
+        )
+        self._threads_combo.grid(row=0, column=5, sticky="e", padx=(0, 12))
+
         self._fmt_combo = ttk.Combobox(
             top,
             textvariable=self._target_fmt,
@@ -93,12 +124,15 @@ class ConverterApp(tk.Tk):
             width=7,
             font=("Segoe UI", 10),
         )
-        self._fmt_combo.grid(row=0, column=4, sticky="e", padx=(0, 12))
+        self._fmt_combo.grid(row=0, column=6, sticky="e", padx=(0, 12))
         self._fmt_combo.bind("<<ComboboxSelected>>", self._on_fmt_changed)
 
         self._convert_btn = ttk.Button(top, text="Convert", style="Convert.TButton",
                                        command=self._start_conversion)
-        self._convert_btn.grid(row=0, column=5, sticky="e")
+        self._convert_btn.grid(row=0, column=7, sticky="e")
+
+        self._stop_btn = ttk.Button(top, text="Stop", style="Stop.TButton",
+                                    command=self._stop_conversion)
 
         tk.Frame(self, bg=ACCENT, height=1).pack(fill="x")
 
@@ -112,6 +146,11 @@ class ConverterApp(tk.Tk):
         self._count_var = tk.StringVar(value="")
         tk.Label(info_frame, textvariable=self._count_var, bg=BG2, fg=FG,
                  font=("Segoe UI", 9, "bold")).pack(side="right")
+
+        self._retry_btn = ttk.Button(
+            info_frame, text="Retry Failed", style="Small.TButton",
+            command=self._retry_failed,
+        )
 
         self._prog_var = tk.DoubleVar(value=0)
         ttk.Progressbar(
@@ -144,7 +183,7 @@ class ConverterApp(tk.Tk):
         self._tree.column("tofmt",      width=85,  stretch=False, anchor="center")
         self._tree.column("tobr",       width=90,  stretch=False, anchor="center")
         self._tree.column("tosr",       width=105, stretch=False, anchor="center")
-        self._tree.column("status",     width=90,  stretch=False, anchor="center")
+        self._tree.column("status",     width=95,  stretch=False, anchor="center")
 
         vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self._tree.yview)
         self._tree.configure(yscrollcommand=vsb.set)
@@ -153,6 +192,7 @@ class ConverterApp(tk.Tk):
 
         self._tree.tag_configure("odd",       background=ROW_ODD)
         self._tree.tag_configure("even",      background=ROW_EVEN)
+        self._tree.tag_configure("queued",    foreground=BLUE)
         self._tree.tag_configure("progress",  foreground=YELLOW)
         self._tree.tag_configure("done",      foreground=GREEN)
         self._tree.tag_configure("skipped",   foreground=FG_DIM)
@@ -180,7 +220,7 @@ class ConverterApp(tk.Tk):
         if self._closing.is_set():
             return
         processed = 0
-        while processed < 100:
+        while processed < 150:
             try:
                 event_type, payload = self._events.get_nowait()
             except queue.Empty:
@@ -229,19 +269,38 @@ class ConverterApp(tk.Tk):
             item = self._items.get(p["item_id"])
             if item:
                 item.status = FileStatus.CONVERTING
+                item.progress = 0.0
                 self._refresh_row(item, scroll=True)
+        elif event_type == "convert_item_progress":
+            item = self._items.get(p["item_id"])
+            if item and item.status == FileStatus.CONVERTING:
+                item.progress = p["pct"]
+                self._refresh_row(item)
+            self._prog_var.set(p["overall"])
+            eta_txt = format_eta(p["eta"])
+            suffix = f"  |  ETA {eta_txt}" if eta_txt else ""
+            self._status_var.set(
+                f"Converting... {p['done']}/{p['total']} ({int(p['overall'])}%){suffix}"
+            )
         elif event_type == "convert_item_done":
             item = self._items.get(p["item_id"])
             if item:
                 item.status = p["status"]
+                item.progress = 100.0 if p["status"] == FileStatus.DONE else 0.0
                 item.error_message = p["error"]
                 item.out_path = p["out_path"]
                 item.out_size_bytes = p["out_size"]
                 self._refresh_row(item, scroll=True)
-            self._prog_var.set(p["pct"])
-            self._status_var.set(f"Converting... {p['done']}/{p['total']}")
+            self._prog_var.set(p["overall"])
+            eta_txt = format_eta(p["eta"])
+            suffix = f"  |  ETA {eta_txt}" if eta_txt else ""
+            self._status_var.set(
+                f"Converting... {p['done']}/{p['total']} ({int(p['overall'])}%){suffix}"
+            )
         elif event_type == "convert_finished":
-            self._conversion_done(p["ok"], p["err"], p["skipped"], p["cancelled"])
+            self._conversion_done(
+                p["ok"], p["err"], p["skipped"], p["cancelled"], p["elapsed"]
+            )
 
     # -- Lifecycle --
 
@@ -250,10 +309,20 @@ class ConverterApp(tk.Tk):
         if self._cfg.source_dir and os.path.isdir(self._cfg.source_dir):
             self._load_files(self._cfg.source_dir)
 
+    def _get_requested_workers(self) -> int:
+        val = self._threads_var.get()
+        if val == "Auto":
+            return 0
+        try:
+            return int(val)
+        except ValueError:
+            return 0
+
     def _save_current_config(self) -> None:
         self._cfg.source_dir = self.source_dir.get()
         self._cfg.output_dir = self.output_dir.get()
         self._cfg.target_format = self._target_fmt.get()
+        self._cfg.max_workers = self._get_requested_workers()
         try:
             self._cfg.window_geometry = self.geometry()
         except tk.TclError:
@@ -323,7 +392,10 @@ class ConverterApp(tk.Tk):
         self.output_dir.set(d)
 
     def _current_settings(self) -> ConversionSettings:
-        return ConversionSettings(target_format=self._target_fmt.get())
+        return ConversionSettings(
+            target_format=self._target_fmt.get(),
+            max_workers=self._get_requested_workers(),
+        )
 
     def _load_files(self, folder: str) -> None:
         try:
@@ -332,6 +404,7 @@ class ConverterApp(tk.Tk):
             messagebox.showerror("Folder error", f"Cannot read folder:\n{e}")
             return
 
+        self._retry_btn.pack_forget()
         self._items.clear()
         self._item_order.clear()
         for row in self._tree.get_children():
@@ -368,14 +441,19 @@ class ConverterApp(tk.Tk):
         ).start()
 
     def _probe_worker(self, gen: int, snapshot: list[tuple[str, str]], ffprobe_exe: Optional[str]) -> None:
-        for item_id, path in snapshot:
-            if self._closing.is_set() or gen != self._probe_gen:
-                return
-            meta = probe_audio_file(path, ffprobe_exe=ffprobe_exe)
-            if self._closing.is_set() or gen != self._probe_gen:
-                return
-            self._post("probe_item", gen=gen, item_id=item_id, meta=meta)
-        self._post("probe_done", gen=gen)
+        completed = probe_files_parallel(
+            snapshot,
+            ffprobe_exe=ffprobe_exe,
+            on_result=lambda iid, meta: self._post("probe_item", gen=gen, item_id=iid, meta=meta),
+            is_cancelled=lambda: self._closing.is_set() or gen != self._probe_gen,
+        )
+        if completed:
+            self._post("probe_done", gen=gen)
+
+    def _status_text(self, item: AudioItem) -> str:
+        if item.status == FileStatus.CONVERTING and item.progress > 0:
+            return f"{int(item.progress)}%"
+        return item.status.value
 
     def _row_values(self, item: AudioItem) -> tuple[str, ...]:
         if item.probed:
@@ -393,7 +471,7 @@ class ConverterApp(tk.Tk):
             to_fmt,
             to_br,
             to_sr,
-            item.status.value,
+            self._status_text(item),
         )
 
     def _refresh_row(self, item: AudioItem, scroll: bool = False) -> None:
@@ -404,7 +482,7 @@ class ConverterApp(tk.Tk):
             if t in ("odd", "even")
         ]
         status_tag = item.status.value.lower()
-        if status_tag in ("progress", "done", "error", "skipped", "cancelled"):
+        if status_tag in ("queued", "progress", "done", "error", "skipped", "cancelled"):
             existing_tags.append(status_tag)
         self._tree.item(item.id, values=self._row_values(item), tags=existing_tags)
         if scroll:
@@ -426,17 +504,27 @@ class ConverterApp(tk.Tk):
 
     def _set_controls_locked(self, locked: bool) -> None:
         btn_state = ["disabled"] if locked else ["!disabled"]
-        self._convert_btn.state(btn_state)
         self._src_btn.state(btn_state)
         self._out_btn.state(btn_state)
         self._fmt_combo.configure(state="disabled" if locked else "readonly")
+        self._threads_combo.configure(state="disabled" if locked else "readonly")
+        if locked:
+            self._convert_btn.grid_remove()
+            self._stop_btn.state(["!disabled"])
+            self._stop_btn.grid(row=0, column=7, sticky="e")
+            self._retry_btn.pack_forget()
+        else:
+            self._stop_btn.grid_remove()
+            self._convert_btn.state(["!disabled"])
+            self._convert_btn.grid(row=0, column=7, sticky="e")
 
     # -- Conversion --
 
-    def _start_conversion(self) -> None:
+    def _start_conversion(self, only_ids: Optional[list[str]] = None) -> None:
         if self._converting:
             return
-        if not self._item_order:
+        target_ids = only_ids if only_ids is not None else list(self._item_order)
+        if not target_ids:
             messagebox.showwarning("No files", "Please select a source folder with audio files.")
             return
         out_dir = self.output_dir.get()
@@ -456,11 +544,19 @@ class ConverterApp(tk.Tk):
             self._ffmpeg_exe = exe
 
         self._converting = True
-        self._engine.reset_cancel()
         self._set_controls_locked(True)
+        self._prog_var.set(0)
+
+        items_snapshot = [self._items[i] for i in target_ids if i in self._items]
+        for item in items_snapshot:
+            item.status = FileStatus.QUEUED
+            item.progress = 0.0
+            item.error_message = ""
+            self._refresh_row(item)
 
         settings = self._current_settings()
-        items_snapshot = [self._items[i] for i in self._item_order]
+        workers = settings.max_workers or default_worker_count()
+        self._status_var.set(f"Starting conversion ({workers} threads)...")
         ffmpeg_exe = self._ffmpeg_exe
 
         threading.Thread(
@@ -468,6 +564,21 @@ class ConverterApp(tk.Tk):
             args=(items_snapshot, settings, out_dir, ffmpeg_exe),
             daemon=True,
         ).start()
+
+    def _stop_conversion(self) -> None:
+        if not self._converting:
+            return
+        self._stop_btn.state(["disabled"])
+        self._status_var.set("Stopping...")
+        threading.Thread(target=self._engine.cancel_all, daemon=True).start()
+
+    def _retry_failed(self) -> None:
+        failed_ids = [
+            iid for iid in self._item_order
+            if self._items[iid].status in (FileStatus.ERROR, FileStatus.CANCELLED)
+        ]
+        if failed_ids:
+            self._start_conversion(only_ids=failed_ids)
 
     def _convert_worker(
         self,
@@ -477,90 +588,88 @@ class ConverterApp(tk.Tk):
         ffmpeg_exe: str,
     ) -> None:
         total = len(items_snapshot)
-        done = 0
-        ok_count = 0
-        err_count = 0
-        skip_count = 0
-        cancel_count = 0
-        ext = OUTPUT_FORMATS[settings.target_format].ext
-        used_paths: set[str] = set()
+        done_counter = {"n": 0}
 
-        for item in items_snapshot:
-            if self._closing.is_set() or self._engine.is_cancelled:
-                cancel_count += 1
-                continue
+        def _on_start(item_id: str) -> None:
+            self._post("convert_item_start", item_id=item_id)
 
-            out_file, should_skip = make_safe_output_path(
-                item.src_path, out_dir, ext, used_paths,
-                rel_subdir=item.rel_path,
-                conflict_policy=settings.conflict_policy,
+        def _on_progress(item_id: str, pct: float, overall: float, eta: Optional[float]) -> None:
+            self._post(
+                "convert_item_progress",
+                item_id=item_id,
+                pct=pct,
+                overall=overall,
+                eta=eta,
+                done=done_counter["n"],
+                total=total,
             )
-            if should_skip:
-                skip_count += 1
-                done += 1
-                self._post(
-                    "convert_item_done",
-                    item_id=item.id,
-                    status=FileStatus.SKIPPED,
-                    error="",
-                    out_path=out_file,
-                    out_size=None,
-                    pct=done * 100 / total,
-                    done=done,
-                    total=total,
-                )
-                continue
 
-            self._post("convert_item_start", item_id=item.id)
-            success, err_msg, cancelled = self._engine.convert_file(
-                ffmpeg_exe, item, out_file, settings
-            )
-            if self._closing.is_set():
-                return
-
-            done += 1
-            if cancelled:
-                cancel_count += 1
-                status = FileStatus.CANCELLED
-                out_size = None
-            elif success:
-                ok_count += 1
-                status = FileStatus.DONE
-                out_size = os.path.getsize(out_file) if os.path.isfile(out_file) else None
-            else:
-                err_count += 1
-                status = FileStatus.ERROR
-                out_size = None
-
+        def _on_done(
+            item_id: str,
+            status: FileStatus,
+            err_msg: str,
+            out_file: str,
+            out_size: Optional[int],
+            overall: float,
+            done: int,
+            tot: int,
+            eta: Optional[float],
+        ) -> None:
+            done_counter["n"] = done
             self._post(
                 "convert_item_done",
-                item_id=item.id,
+                item_id=item_id,
                 status=status,
                 error=err_msg,
                 out_path=out_file,
                 out_size=out_size,
-                pct=done * 100 / total,
+                overall=overall,
                 done=done,
-                total=total,
+                total=tot,
+                eta=eta,
             )
 
-        self._post(
-            "convert_finished",
-            ok=ok_count,
-            err=err_count,
-            skipped=skip_count,
-            cancelled=cancel_count,
+        summary = self._engine.run_batch(
+            ffmpeg_exe=ffmpeg_exe,
+            items=items_snapshot,
+            out_dir=out_dir,
+            settings=settings,
+            on_item_start=_on_start,
+            on_item_progress=_on_progress,
+            on_item_done=_on_done,
         )
+        self._post("convert_finished", **summary)
 
-    def _conversion_done(self, ok_count: int, err_count: int, skip_count: int, cancel_count: int) -> None:
+    def _conversion_done(
+        self, ok_count: int, err_count: int, skip_count: int, cancel_count: int, elapsed: float
+    ) -> None:
         self._converting = False
         self._set_controls_locked(False)
-        if cancel_count == 0:
-            self._prog_var.set(100)
-        if err_count == 0 and cancel_count == 0:
-            self._status_var.set(f"All done! ({ok_count} converted)")
-            messagebox.showinfo("Done!", f"Conversion complete! ({ok_count} files)")
-        elif ok_count == 0 and err_count > 0:
+        elapsed_str = f"{elapsed:.1f}s"
+
+        has_retryable = any(
+            self._items[iid].status in (FileStatus.ERROR, FileStatus.CANCELLED)
+            for iid in self._item_order
+        )
+        if has_retryable:
+            self._retry_btn.pack(side="right", padx=(0, 12))
+        else:
+            self._retry_btn.pack_forget()
+
+        if cancel_count > 0:
+            self._status_var.set(
+                f"Cancelled after {elapsed_str}: {ok_count} done, {cancel_count} cancelled, {err_count} failed"
+            )
+            return
+
+        self._prog_var.set(100)
+        if err_count == 0:
+            skip_part = f", {skip_count} skipped" if skip_count else ""
+            self._status_var.set(f"All done in {elapsed_str}! ({ok_count} converted{skip_part})")
+            messagebox.showinfo(
+                "Done!", f"Conversion complete in {elapsed_str}!\nConverted: {ok_count}{skip_part}"
+            )
+        elif ok_count == 0:
             self._status_var.set(f"Failed ({err_count} errors — double-click row for details)")
             messagebox.showerror(
                 "Conversion failed",
@@ -568,7 +677,7 @@ class ConverterApp(tk.Tk):
             )
         else:
             self._status_var.set(
-                f"Finished: {ok_count} done, {err_count} failed, {skip_count} skipped"
+                f"Finished in {elapsed_str}: {ok_count} done, {err_count} failed (double-click Error row)"
             )
             messagebox.showwarning(
                 "Completed with issues",

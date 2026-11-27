@@ -1,7 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import subprocess
-from typing import Optional
+from typing import Callable, Optional
 
 from core.ffmpeg_manager import SUBPROCESS_FLAGS, find_ffprobe
 from core.models import AUDIO_EXTENSIONS, AudioItem
@@ -115,3 +116,39 @@ def probe_audio_file(path: str, ffprobe_exe: Optional[str] = None) -> dict:
         }
     except Exception:
         return empty
+
+
+def probe_files_parallel(
+    items: list[tuple[str, str]],
+    ffprobe_exe: Optional[str],
+    on_result: Callable[[str, dict], None],
+    is_cancelled: Callable[[], bool],
+    max_workers: Optional[int] = None,
+) -> bool:
+    """
+    Probe (item_id, path) pairs in parallel using a thread pool.
+    Returns True if completed without cancellation.
+    """
+    if not items:
+        return True
+    workers = max_workers or max(2, min(8, os.cpu_count() or 4))
+
+    def _task(item_id: str, path: str) -> tuple[str, Optional[dict]]:
+        if is_cancelled():
+            return item_id, None
+        return item_id, probe_audio_file(path, ffprobe_exe=ffprobe_exe)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_task, item_id, path) for item_id, path in items]
+        for fut in as_completed(futures):
+            if is_cancelled():
+                for pending in futures:
+                    pending.cancel()
+                return False
+            try:
+                item_id, meta = fut.result()
+            except Exception:
+                continue
+            if meta is not None and not is_cancelled():
+                on_result(item_id, meta)
+    return not is_cancelled()
