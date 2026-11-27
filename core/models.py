@@ -5,13 +5,35 @@ import uuid
 from typing import Optional
 
 APP_NAME = "AudioConverter"
-APP_VERSION = "0.4"
+APP_VERSION = "0.5"
 
 AUDIO_EXTENSIONS = {
     ".m4a", ".aac", ".mp3", ".flac", ".wav", ".ogg", ".oga",
     ".wma", ".opus", ".aiff", ".aif", ".ape", ".mp2", ".ac3",
     ".wv", ".mka", ".ra", ".amr",
 }
+
+BITRATE_PRESETS = [
+    ("Auto", "auto"),
+    ("320k", "320k"),
+    ("256k", "256k"),
+    ("192k", "192k"),
+    ("128k", "128k"),
+    ("96k", "96k"),
+    ("VBR V0", "vbr0"),
+]
+
+SAMPLE_RATE_PRESETS = [
+    ("Auto", "auto"),
+    ("44100 Hz", "44100"),
+    ("48000 Hz", "48000"),
+]
+
+CONFLICT_POLICIES = [
+    ("Rename (_1)", "rename"),
+    ("Overwrite", "overwrite"),
+    ("Skip existing", "skip"),
+]
 
 
 class FileStatus(Enum):
@@ -38,9 +60,12 @@ class FormatSpec:
     min_sample_rate: int = 8000
     max_sample_rate: int = 192000
     supports_cover_art: bool = False
+    extra_mux_flags: tuple[str, ...] = ()
 
 
 MP3_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+OPUS_SAMPLE_RATES = (8000, 12000, 16000, 24000, 48000)
+AAC_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000)
 
 OUTPUT_FORMATS: dict[str, FormatSpec] = {
     "mp3": FormatSpec(
@@ -55,6 +80,7 @@ OUTPUT_FORMATS: dict[str, FormatSpec] = {
         allowed_sample_rates=MP3_SAMPLE_RATES,
         max_sample_rate=48000,
         supports_cover_art=True,
+        extra_mux_flags=("-id3v2_version", "3"),
     ),
     "flac": FormatSpec(
         key="flac",
@@ -75,6 +101,42 @@ OUTPUT_FORMATS: dict[str, FormatSpec] = {
         default_bitrate=192,
         max_sample_rate=48000,
         supports_cover_art=False,
+    ),
+    "opus": FormatSpec(
+        key="opus",
+        ffmpeg_format="opus",
+        codec_flags=("-c:a", "libopus"),
+        ext=".opus",
+        is_lossless=False,
+        min_bitrate=24,
+        max_bitrate=510,
+        default_bitrate=128,
+        allowed_sample_rates=OPUS_SAMPLE_RATES,
+        max_sample_rate=48000,
+        supports_cover_art=False,
+    ),
+    "m4a": FormatSpec(
+        key="m4a",
+        ffmpeg_format="ipod",
+        codec_flags=("-c:a", "aac"),
+        ext=".m4a",
+        is_lossless=False,
+        min_bitrate=48,
+        max_bitrate=320,
+        default_bitrate=192,
+        allowed_sample_rates=AAC_SAMPLE_RATES,
+        max_sample_rate=96000,
+        supports_cover_art=True,
+        extra_mux_flags=("-movflags", "+faststart"),
+    ),
+    "alac": FormatSpec(
+        key="alac",
+        ffmpeg_format="ipod",
+        codec_flags=("-c:a", "alac"),
+        ext=".m4a",
+        is_lossless=True,
+        supports_cover_art=True,
+        extra_mux_flags=("-movflags", "+faststart"),
     ),
     "wav": FormatSpec(
         key="wav",
@@ -109,6 +171,12 @@ class AudioItem:
     @property
     def filename(self) -> str:
         return os.path.basename(self.src_path)
+
+    @property
+    def display_name(self) -> str:
+        if self.rel_path:
+            return os.path.join(self.rel_path, self.filename)
+        return self.filename
 
     @property
     def src_format(self) -> str:
@@ -179,6 +247,15 @@ def format_bytes(num_bytes: Optional[int]) -> str:
     return f"{size:.1f} GB"
 
 
+def _snap_sample_rate(raw_sr: int, allowed: tuple[int, ...]) -> int:
+    """Clamp to supported range and prefer next higher valid rate (e.g. 44100 -> 48000 for Opus)."""
+    clamped = max(allowed[0], min(raw_sr, allowed[-1]))
+    for rate in allowed:
+        if rate >= clamped:
+            return rate
+    return allowed[-1]
+
+
 def resolve_output_params(
     settings_or_fmt,
     bitrate_kbps: Optional[int] = None,
@@ -207,10 +284,9 @@ def resolve_output_params(
         raw_sr = sample_rate_hz
 
     if not raw_sr or raw_sr <= 0:
-        target_sr = 44100
+        target_sr = 48000 if spec.key == "opus" else 44100
     elif spec.allowed_sample_rates:
-        clamped = max(spec.allowed_sample_rates[0], min(raw_sr, spec.allowed_sample_rates[-1]))
-        target_sr = min(spec.allowed_sample_rates, key=lambda r: abs(r - clamped))
+        target_sr = _snap_sample_rate(raw_sr, spec.allowed_sample_rates)
     else:
         target_sr = max(spec.min_sample_rate, min(raw_sr, spec.max_sample_rate))
 
@@ -221,9 +297,14 @@ def resolve_output_params(
     elif br_mode == "vbr0" and spec.key == "mp3":
         bitrate_flag = ("-q:a", "0")
         to_br_label = "VBR V0"
+    elif br_mode == "vbr0" and spec.key == "ogg":
+        bitrate_flag = ("-q:a", "7")
+        to_br_label = "VBR Q7"
     else:
         raw_br: Optional[int] = None
-        if br_mode and br_mode != "auto":
+        if br_mode == "vbr0":
+            raw_br = 160 if spec.key == "opus" else 256
+        elif br_mode and br_mode != "auto":
             try:
                 raw_br = int(br_mode.lower().rstrip("k"))
             except ValueError:
@@ -233,7 +314,9 @@ def resolve_output_params(
         if not raw_br or raw_br <= 0:
             target_br = spec.default_bitrate
         else:
-            target_br = max(spec.min_bitrate, min(raw_br, spec.max_bitrate))
+            # Cap auto-mode bitrate on lossless sources sensibly (e.g. WAV 1411k -> Opus 256k / MP3 320k)
+            auto_cap = 256 if (spec.key == "opus" and br_mode == "auto") else spec.max_bitrate
+            target_br = max(spec.min_bitrate, min(raw_br, auto_cap))
         bitrate_flag = ("-b:a", f"{target_br}k")
         to_br_label = f"{target_br}k"
 
@@ -280,7 +363,6 @@ def make_safe_output_path(
         used_paths.add(base_norm)
         return base_candidate, False
 
-    # Disambiguate collisions or self-overwrite
     counter = 1
     while True:
         candidate = os.path.join(target_dir, f"{stem}_{counter}{ext}")

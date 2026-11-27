@@ -92,18 +92,33 @@ class ConversionEngine:
         cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
         if enable_progress:
             cmd += ["-progress", "pipe:1", "-nostats"]
-        cmd += ["-i", item.src_path, "-vn"]
+        cmd += ["-i", item.src_path]
+
+        # Stream mapping: keep embedded album cover art when supported & requested
+        keep_art = settings.keep_cover_art and item.has_cover_art and p.spec.supports_cover_art
+        if keep_art:
+            cmd += ["-map", "0:a:0", "-map", "0:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+        else:
+            cmd += ["-map", "0:a:0", "-vn"]
 
         if settings.keep_metadata:
             cmd += ["-map_metadata", "0"]
         else:
             cmd += ["-map_metadata", "-1"]
 
+        if settings.normalize_loudness:
+            cmd += ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]
+
+        if settings.force_mono:
+            cmd += ["-ac", "1"]
+
         if p.bitrate_flag:
             cmd += list(p.bitrate_flag)
 
         cmd += ["-ar", str(p.sample_rate_hz)]
         cmd += list(p.spec.codec_flags)
+        if p.spec.extra_mux_flags:
+            cmd += list(p.spec.extra_mux_flags)
         cmd += ["-f", p.spec.ffmpeg_format, tmp_dst]
         return cmd
 

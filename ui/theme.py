@@ -106,4 +106,15 @@ def apply_theme(root) -> ttk.Style:
         lightcolor=GREEN,
         darkcolor=GREEN,
     )
+    style.configure(
+        "App.TCheckbutton",
+        background=BG2,
+        foreground=FG,
+        font=("Segoe UI", 9),
+    )
+    style.map(
+        "App.TCheckbutton",
+        background=[("active", BG2)],
+        foreground=[("disabled", FG_DIM)],
+    )
     return style

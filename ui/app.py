@@ -10,7 +10,10 @@ from core.engine import ConversionEngine, default_worker_count, format_eta
 from core.ffmpeg_manager import download_ffmpeg, find_ffmpeg, find_ffprobe
 from core.models import (
     APP_VERSION,
+    BITRATE_PRESETS,
+    CONFLICT_POLICIES,
     OUTPUT_FORMATS,
+    SAMPLE_RATE_PRESETS,
     AudioItem,
     ConversionSettings,
     FileStatus,
@@ -35,6 +38,20 @@ from ui.theme import (
 THREAD_CHOICES = ["Auto", "1", "2", "4", "6", "8"]
 
 
+def _label_for_value(pairs: list[tuple[str, str]], value: str) -> str:
+    for label, val in pairs:
+        if val == value:
+            return label
+    return pairs[0][0]
+
+
+def _value_for_label(pairs: list[tuple[str, str]], label: str) -> str:
+    for lbl, val in pairs:
+        if lbl == label:
+            return val
+    return pairs[0][1]
+
+
 class ConverterApp(tk.Tk):
     def __init__(self, config_path: Optional[str] = None):
         super().__init__()
@@ -55,6 +72,15 @@ class ConverterApp(tk.Tk):
         if saved_threads not in THREAD_CHOICES:
             saved_threads = "Auto"
         self._threads_var = tk.StringVar(value=saved_threads)
+
+        self._bitrate_var = tk.StringVar(value=_label_for_value(BITRATE_PRESETS, self._cfg.bitrate_mode))
+        self._samplerate_var = tk.StringVar(value=_label_for_value(SAMPLE_RATE_PRESETS, self._cfg.sample_rate_mode))
+        self._conflict_var = tk.StringVar(value=_label_for_value(CONFLICT_POLICIES, self._cfg.conflict_policy))
+
+        self._subfolders_var = tk.BooleanVar(value=self._cfg.include_subfolders)
+        self._keep_tags_var = tk.BooleanVar(value=self._cfg.keep_metadata and self._cfg.keep_cover_art)
+        self._loudnorm_var = tk.BooleanVar(value=self._cfg.normalize_loudness)
+        self._mono_var = tk.BooleanVar(value=self._cfg.force_mono)
 
         self._items: dict[str, AudioItem] = {}
         self._item_order: list[str] = []
@@ -85,7 +111,8 @@ class ConverterApp(tk.Tk):
         self.geometry(f"{win_w}x{win_h}")
 
     def _build_ui(self) -> None:
-        top = tk.Frame(self, bg=BG, pady=12, padx=16)
+        # Row 1: Primary toolbar (Source, Output, Format, Convert/Stop)
+        top = tk.Frame(self, bg=BG, pady=10, padx=16)
         top.pack(fill="x")
         top.columnconfigure(1, weight=1)
         top.columnconfigure(3, weight=1)
@@ -104,35 +131,101 @@ class ConverterApp(tk.Tk):
                  font=("Segoe UI", 9), anchor="w", padx=8).grid(
                      row=0, column=3, sticky="ew", padx=(0, 12))
 
-        tk.Label(top, text="Threads:", bg=BG, fg=FG_DIM,
-                 font=("Segoe UI", 9)).grid(row=0, column=4, sticky="e", padx=(0, 4))
-        self._threads_combo = ttk.Combobox(
-            top,
-            textvariable=self._threads_var,
-            values=THREAD_CHOICES,
-            state="readonly",
-            width=5,
-            font=("Segoe UI", 9),
-        )
-        self._threads_combo.grid(row=0, column=5, sticky="e", padx=(0, 12))
-
         self._fmt_combo = ttk.Combobox(
             top,
             textvariable=self._target_fmt,
             values=list(OUTPUT_FORMATS.keys()),
             state="readonly",
             width=7,
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 10, "bold"),
         )
-        self._fmt_combo.grid(row=0, column=6, sticky="e", padx=(0, 12))
-        self._fmt_combo.bind("<<ComboboxSelected>>", self._on_fmt_changed)
+        self._fmt_combo.grid(row=0, column=4, sticky="e", padx=(0, 12))
+        self._fmt_combo.bind("<<ComboboxSelected>>", self._on_settings_changed)
 
         self._convert_btn = ttk.Button(top, text="Convert", style="Convert.TButton",
                                        command=self._start_conversion)
-        self._convert_btn.grid(row=0, column=7, sticky="e")
+        self._convert_btn.grid(row=0, column=5, sticky="e")
 
         self._stop_btn = ttk.Button(top, text="Stop", style="Stop.TButton",
                                     command=self._stop_conversion)
+
+        # Row 2: Audio & batch options bar
+        opts = tk.Frame(self, bg=BG2, pady=6, padx=16)
+        opts.pack(fill="x")
+
+        tk.Label(opts, text="Bitrate:", bg=BG2, fg=FG_DIM,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        self._br_combo = ttk.Combobox(
+            opts,
+            textvariable=self._bitrate_var,
+            values=[lbl for lbl, _ in BITRATE_PRESETS],
+            state="readonly",
+            width=8,
+            font=("Segoe UI", 9),
+        )
+        self._br_combo.pack(side="left", padx=(0, 12))
+        self._br_combo.bind("<<ComboboxSelected>>", self._on_settings_changed)
+
+        tk.Label(opts, text="Rate:", bg=BG2, fg=FG_DIM,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        self._sr_combo = ttk.Combobox(
+            opts,
+            textvariable=self._samplerate_var,
+            values=[lbl for lbl, _ in SAMPLE_RATE_PRESETS],
+            state="readonly",
+            width=9,
+            font=("Segoe UI", 9),
+        )
+        self._sr_combo.pack(side="left", padx=(0, 12))
+        self._sr_combo.bind("<<ComboboxSelected>>", self._on_settings_changed)
+
+        tk.Label(opts, text="If exists:", bg=BG2, fg=FG_DIM,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        self._conflict_combo = ttk.Combobox(
+            opts,
+            textvariable=self._conflict_var,
+            values=[lbl for lbl, _ in CONFLICT_POLICIES],
+            state="readonly",
+            width=12,
+            font=("Segoe UI", 9),
+        )
+        self._conflict_combo.pack(side="left", padx=(0, 12))
+
+        tk.Label(opts, text="Threads:", bg=BG2, fg=FG_DIM,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        self._threads_combo = ttk.Combobox(
+            opts,
+            textvariable=self._threads_var,
+            values=THREAD_CHOICES,
+            state="readonly",
+            width=5,
+            font=("Segoe UI", 9),
+        )
+        self._threads_combo.pack(side="left", padx=(0, 16))
+
+        self._subfolders_cb = ttk.Checkbutton(
+            opts, text="Subfolders", variable=self._subfolders_var,
+            style="App.TCheckbutton", command=self._on_subfolders_toggled,
+        )
+        self._subfolders_cb.pack(side="left", padx=(0, 10))
+
+        self._tags_cb = ttk.Checkbutton(
+            opts, text="Tags & Cover", variable=self._keep_tags_var,
+            style="App.TCheckbutton",
+        )
+        self._tags_cb.pack(side="left", padx=(0, 10))
+
+        self._loudnorm_cb = ttk.Checkbutton(
+            opts, text="Normalize", variable=self._loudnorm_var,
+            style="App.TCheckbutton",
+        )
+        self._loudnorm_cb.pack(side="left", padx=(0, 10))
+
+        self._mono_cb = ttk.Checkbutton(
+            opts, text="Mono", variable=self._mono_var,
+            style="App.TCheckbutton",
+        )
+        self._mono_cb.pack(side="left")
 
         tk.Frame(self, bg=ACCENT, height=1).pack(fill="x")
 
@@ -210,7 +303,7 @@ class ConverterApp(tk.Tk):
         tk.Label(bottom_bar, text=f"version {APP_VERSION}", bg=BG, fg=FG_DIM,
                  font=("Segoe UI", 8)).pack(side="right")
 
-    # -- Event queue pump (100% main-thread UI updates) --
+    # -- Event queue pump --
 
     def _post(self, event_type: str, **payload) -> None:
         if not self._closing.is_set():
@@ -318,11 +411,35 @@ class ConverterApp(tk.Tk):
         except ValueError:
             return 0
 
+    def _current_settings(self) -> ConversionSettings:
+        keep_tags = bool(self._keep_tags_var.get())
+        return ConversionSettings(
+            target_format=self._target_fmt.get(),
+            bitrate_mode=_value_for_label(BITRATE_PRESETS, self._bitrate_var.get()),
+            sample_rate_mode=_value_for_label(SAMPLE_RATE_PRESETS, self._samplerate_var.get()),
+            keep_metadata=keep_tags,
+            keep_cover_art=keep_tags,
+            include_subfolders=bool(self._subfolders_var.get()),
+            conflict_policy=_value_for_label(CONFLICT_POLICIES, self._conflict_var.get()),
+            normalize_loudness=bool(self._loudnorm_var.get()),
+            force_mono=bool(self._mono_var.get()),
+            max_workers=self._get_requested_workers(),
+        )
+
     def _save_current_config(self) -> None:
+        s = self._current_settings()
         self._cfg.source_dir = self.source_dir.get()
         self._cfg.output_dir = self.output_dir.get()
-        self._cfg.target_format = self._target_fmt.get()
-        self._cfg.max_workers = self._get_requested_workers()
+        self._cfg.target_format = s.target_format
+        self._cfg.bitrate_mode = s.bitrate_mode
+        self._cfg.sample_rate_mode = s.sample_rate_mode
+        self._cfg.keep_metadata = s.keep_metadata
+        self._cfg.keep_cover_art = s.keep_cover_art
+        self._cfg.include_subfolders = s.include_subfolders
+        self._cfg.conflict_policy = s.conflict_policy
+        self._cfg.normalize_loudness = s.normalize_loudness
+        self._cfg.force_mono = s.force_mono
+        self._cfg.max_workers = s.max_workers
         try:
             self._cfg.window_geometry = self.geometry()
         except tk.TclError:
@@ -391,15 +508,16 @@ class ConverterApp(tk.Tk):
             return
         self.output_dir.set(d)
 
-    def _current_settings(self) -> ConversionSettings:
-        return ConversionSettings(
-            target_format=self._target_fmt.get(),
-            max_workers=self._get_requested_workers(),
-        )
+    def _on_subfolders_toggled(self) -> None:
+        if self._converting:
+            return
+        src = self.source_dir.get()
+        if src and os.path.isdir(src):
+            self._load_files(src)
 
     def _load_files(self, folder: str) -> None:
         try:
-            scanned = scan_audio_files(folder, recursive=False)
+            scanned = scan_audio_files(folder, recursive=bool(self._subfolders_var.get()))
         except OSError as e:
             messagebox.showerror("Folder error", f"Cannot read folder:\n{e}")
             return
@@ -464,7 +582,7 @@ class ConverterApp(tk.Tk):
         else:
             to_fmt, to_br, to_sr = "...", "...", "..."
         return (
-            item.filename,
+            item.display_name,
             item.src_format,
             item.bitrate_label,
             item.samplerate_label,
@@ -488,7 +606,7 @@ class ConverterApp(tk.Tk):
         if scroll:
             self._tree.see(item.id)
 
-    def _on_fmt_changed(self, _event=None) -> None:
+    def _on_settings_changed(self, _event=None) -> None:
         if self._converting:
             return
         for item_id in self._item_order:
@@ -504,19 +622,23 @@ class ConverterApp(tk.Tk):
 
     def _set_controls_locked(self, locked: bool) -> None:
         btn_state = ["disabled"] if locked else ["!disabled"]
-        self._src_btn.state(btn_state)
-        self._out_btn.state(btn_state)
-        self._fmt_combo.configure(state="disabled" if locked else "readonly")
-        self._threads_combo.configure(state="disabled" if locked else "readonly")
+        combo_state = "disabled" if locked else "readonly"
+        for btn in (self._src_btn, self._out_btn, self._subfolders_cb,
+                    self._tags_cb, self._loudnorm_cb, self._mono_cb):
+            btn.state(btn_state)
+        for cb in (self._fmt_combo, self._br_combo, self._sr_combo,
+                   self._conflict_combo, self._threads_combo):
+            cb.configure(state=combo_state)
+
         if locked:
             self._convert_btn.grid_remove()
             self._stop_btn.state(["!disabled"])
-            self._stop_btn.grid(row=0, column=7, sticky="e")
+            self._stop_btn.grid(row=0, column=5, sticky="e")
             self._retry_btn.pack_forget()
         else:
             self._stop_btn.grid_remove()
             self._convert_btn.state(["!disabled"])
-            self._convert_btn.grid(row=0, column=7, sticky="e")
+            self._convert_btn.grid(row=0, column=5, sticky="e")
 
     # -- Conversion --
 
