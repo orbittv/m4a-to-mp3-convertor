@@ -8,6 +8,32 @@ from core.ffmpeg_manager import SUBPROCESS_FLAGS, find_ffprobe
 from core.models import AUDIO_EXTENSIONS, AudioItem
 
 
+def make_audio_item(full_path: str, rel_dir: str = "") -> Optional[AudioItem]:
+    """Create an AudioItem if full_path is a supported audio file."""
+    if not os.path.isfile(full_path):
+        return None
+    if os.path.splitext(full_path)[1].lower() not in AUDIO_EXTENSIONS:
+        return None
+    try:
+        size = os.path.getsize(full_path)
+    except OSError:
+        size = 0
+    return AudioItem(src_path=os.path.abspath(full_path), rel_path=rel_dir, size_bytes=size)
+
+
+def collect_dropped_paths(paths: list[str], recursive: bool = False) -> list[AudioItem]:
+    """Collect AudioItems from a mixed list of dropped files and folders."""
+    items: list[AudioItem] = []
+    for p in paths:
+        if os.path.isdir(p):
+            items.extend(scan_audio_files(p, recursive=recursive))
+        else:
+            item = make_audio_item(p)
+            if item:
+                items.append(item)
+    return items
+
+
 def scan_audio_files(folder: str, recursive: bool = False) -> list[AudioItem]:
     """Scan folder for supported audio files and return sorted AudioItem list."""
     items: list[AudioItem] = []

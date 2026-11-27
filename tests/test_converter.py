@@ -300,6 +300,58 @@ class TestAudioConverterSuite(unittest.TestCase):
             self.assertTrue(loaded.normalize_loudness)
             self.assertTrue(loaded.force_mono)
 
+    def test_ui_icon_dnd_sort_filter_and_selection(self):
+        ffmpeg = ffmpeg_manager.find_ffmpeg()
+        if not ffmpeg:
+            self.skipTest("ffmpeg not available")
+
+        ico_path = os.path.join(PROJECT_ROOT, "assets", "icon.ico")
+        self.assertTrue(os.path.isfile(ico_path) and os.path.getsize(ico_path) > 100)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f1 = os.path.join(tmp, "alpha.flac")
+            f2 = os.path.join(tmp, "zeta.wav")
+            _make_tone(ffmpeg, f1, duration=0.4, codec="flac")
+            _make_tone(ffmpeg, f2, duration=0.6, codec="pcm_s16le")
+
+            cfg_path = os.path.join(tmp, "ui_cfg.json")
+            app = ConverterApp(config_path=cfg_path, enable_dnd=True)
+            try:
+                app.update()
+                if app._dnd:
+                    app._dnd.attach()
+                app._on_files_dropped([f1, f2])
+                # Duplicate drop must be ignored
+                app._on_files_dropped([f1])
+                self.assertEqual(len(app._item_order), 2)
+                self.assertTrue(app.output_dir.get().endswith("converted"))
+
+                # Sort descending by name -> zeta first
+                app._sort_by("name")
+                app._sort_by("name")
+                first_item = app._items[app._item_order[0]]
+                self.assertEqual(first_item.filename, "zeta.wav")
+
+                # Filter by 'alpha' -> 1 visible row
+                app._search_var.set("alpha")
+                self.assertEqual(len(app._tree.get_children()), 1)
+                app._search_var.set("")
+                self.assertEqual(len(app._tree.get_children()), 2)
+
+                # Toggle select all -> 0/2 selected -> toggle back -> 2/2
+                app._toggle_select_all()
+                self.assertEqual(app._count_var.get(), "0/2 selected")
+                app._toggle_select_all()
+                self.assertEqual(app._count_var.get(), "2/2 selected")
+
+                # Size savings display
+                it = app._items[app._item_order[0]]
+                it.status = models.FileStatus.DONE
+                it.out_size_bytes = 10240
+                self.assertIn("->", it.size_label)
+            finally:
+                app._on_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

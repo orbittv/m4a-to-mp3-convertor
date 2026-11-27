@@ -5,7 +5,7 @@ import uuid
 from typing import Optional
 
 APP_NAME = "AudioConverter"
-APP_VERSION = "0.5"
+APP_VERSION = "0.9"
 
 AUDIO_EXTENSIONS = {
     ".m4a", ".aac", ".mp3", ".flac", ".wav", ".ogg", ".oga",
@@ -209,7 +209,10 @@ class AudioItem:
 
     @property
     def size_label(self) -> str:
-        return format_bytes(self.size_bytes)
+        src_s = format_bytes(self.size_bytes)
+        if self.out_size_bytes is not None and self.status == FileStatus.DONE:
+            return f"{src_s} -> {format_bytes(self.out_size_bytes)}"
+        return src_s
 
 
 @dataclass
